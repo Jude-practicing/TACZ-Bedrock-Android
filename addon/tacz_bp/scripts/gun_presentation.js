@@ -35,6 +35,9 @@ function updateDrop(entry, entity) {
     }
 }
 
+const sprintMultiplier = 1.3;
+const walkActions = 1 | 2 | 8;
+const refitFlag = 16;
 const movementKey = "tacz:movement_restore";
 let localPlayer, signal;
 let lastSync = -100, lastDimension;
@@ -64,19 +67,27 @@ function updateMovement(player, state, factor) {
     if (!attr) return;
     const current = attr.currentValue;
     const prev = state.movement;
-    const owned = prev && Math.abs(current - prev.applied) < 0.000001;
-    if (owned && prev.factor === factor && factor !== 1) return;
+    const sprinting = player.isSprinting;
+    const changedSprint = prev && prev.sprinting !== undefined && sprinting !== prev.sprinting;
+    const owned = prev && (Math.abs(current - prev.applied) < 0.000001 ||
+        (changedSprint && Math.abs(current - prev.applied * (sprinting ? sprintMultiplier : 1 / sprintMultiplier)) < 0.000001));
+    if (owned && prev.factor === factor && factor !== 1) {
+        prev.sprinting = sprinting;
+        prev.applied = current;
+        return;
+    }
     if (factor === 1) {
         if (owned) attr.setCurrentValue(prev.base);
         state.movement = undefined;
         player.setDynamicProperty(movementKey, undefined);
         return;
     }
-    const base = owned ? prev.base : current;
+    const sprintBonus = sprinting && Math.abs(current - attr.defaultValue * sprintMultiplier) < 0.000001;
+    const base = owned ? prev.base : sprintBonus ? attr.defaultValue : current;
     if (!Number.isFinite(base) || base <= 0) return;
     const value = base * factor;
     if (!attr.setCurrentValue(value)) return;
-    state.movement = { base, applied: attr.currentValue, factor };
+    state.movement = { base, applied: attr.currentValue, factor, sprinting };
     player.setDynamicProperty(movementKey, JSON.stringify(state.movement));
 }
 
@@ -107,10 +118,11 @@ export function updateHeldPresentation(players, gunProfile, optionsFor, notifyNa
                 system.currentTick - state.stance.tick <= 18;
             if (!active) state.stance = undefined;
             const flags = active ? state.stance.flags : 0;
+            const gunAction = (flags & walkActions) !== 0 && (flags & refitFlag) === 0;
             let pose;
             if (profile && !player.isSleeping && !player.isSwimming && !player.isGliding) {
                 if (profile.pose === "minigun") pose = "minigun";
-                else if (active ? flags & 4 : player.isSprinting) pose = "sprint";
+                else if (!gunAction && player.isSprinting) pose = "sprint";
                 else pose = (flags & 1) && profile.pose !== "hold" ? "aim" : "hold";
             }
             if (pose !== state.pose || (pose && (id !== state.poseGun || system.currentTick >= state.refreshPose))) {
@@ -125,8 +137,13 @@ export function updateHeldPresentation(players, gunProfile, optionsFor, notifyNa
             state.feet = profile ? player.location : undefined;
             state.dimension = player.dimension.id;
             state.tick = system.currentTick;
-            const factor = active && Number.isFinite(state.stance.factor) ? Math.max(0, Math.min(3, state.stance.factor)) : 1;
-            updateMovement(player, state, factor);
+            if (!gunAction || player.isSwimming || player.isGliding || player.isFlying || player.isSleeping) {
+                if (state.movement) updateMovement(player, state, 1);
+                continue;
+            }
+            const factor = state.stance.factor;
+            const speed = Number.isFinite(factor) ? Math.max(0, Math.min(1, factor)) : 1;
+            updateMovement(player, state, player.isSprinting ? speed / sprintMultiplier : speed);
         } catch {}
     }
 }

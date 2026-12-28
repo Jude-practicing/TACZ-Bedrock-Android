@@ -67,6 +67,33 @@ const void* gPlayer = nullptr;
 std::optional<int64_t> gPlayerId;
 Clock::time_point gLastPoll{};
 std::deque<PendingAction> gPending;
+std::optional<GunState> gGunState;
+std::atomic<bool> gGunStateReady{false};
+
+void resetGunState() {
+    gGunState.reset();
+    gGunStateReady.store(false, std::memory_order_release);
+}
+
+bool receiveGunState(std::string_view text) {
+    const auto data = Json::parse(text, nullptr, false);
+    if (!data.is_array() || data.size() != 5 || !data[0].is_number_unsigned() ||
+        !data[1].is_string() || !data[2].is_array() || data[2].size() > 6 ||
+        !data[3].is_string() || !data[4].is_boolean()) return false;
+    GunState state;
+    state.session = data[0].get<uint64_t>();
+    state.instance = data[1].get<std::string>();
+    state.offhand = data[3].get<std::string>();
+    state.rejected = data[4].get<bool>() ||
+        (gGunState && gGunState->session == state.session && gGunState->rejected);
+    for (size_t i = 0; i < data[2].size(); ++i) {
+        if (!data[2][i].is_string()) return false;
+        state.installed[i] = data[2][i].get<std::string>();
+    }
+    gGunState = std::move(state);
+    gGunStateReady.store(true, std::memory_order_release);
+    return true;
+}
 
 void release(JsContext* ctx, JsValue value) {
     if (value.tag < -9 || value.tag >= 0) return;
@@ -113,7 +140,9 @@ JsValue deliverSignal(JsContext* ctx, const JsValue* args) {
         std::lock_guard lock(gMutex);
         if (ctx == gContext && gSignal && gPlayerId && tokenLength <= 1024 &&
             parsed.ec == std::errc{} && parsed.ptr == id + idLength && signalPlayer == *gPlayerId) {
-            delivered = gSignal(std::string_view(token, tokenLength));
+            constexpr std::string_view prefix = "gun_state_";
+            const std::string_view value(token, tokenLength);
+            delivered = value.starts_with(prefix) ? receiveGunState(value.substr(prefix.size())) : gSignal(value);
         }
     }
     gJs.freeString(ctx, token);
@@ -138,6 +167,7 @@ JsValue eval(JsContext* ctx, const char* source, size_t len, const char* filenam
             gContext = ctx;
             gHasWorldScript.store(true, std::memory_order_release);
             gPending.clear();
+            resetGunState();
             gLastPoll = {};
         } else {
             release(ctx, gJs.exception(ctx));
@@ -199,6 +229,7 @@ void remove() {
     gPlayerId.reset();
     gLastPoll = {};
     gPending.clear();
+    resetGunState();
 }
 
 bool hasWorldScript() {
@@ -211,7 +242,16 @@ void setLocalPlayer(const void* player, std::optional<int64_t> uniqueId) {
         gPlayer = player;
         gPlayerId = uniqueId;
         gPending.clear();
+        resetGunState();
     }
+}
+
+std::optional<GunState> takeGunState() {
+    if (!gGunStateReady.load(std::memory_order_acquire)) return std::nullopt;
+    std::lock_guard lock(gMutex);
+    auto state = std::move(gGunState);
+    resetGunState();
+    return state;
 }
 
 bool queueAction(Json action) {

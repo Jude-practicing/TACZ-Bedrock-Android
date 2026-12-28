@@ -65,12 +65,6 @@ int copyHeatBlobs(float* out, int maxBlobs) {
     return count;
 }
 
-static std::atomic<bool> gArmed{false};
-
-void setWalkCapActive(bool active) {
-    gArmed.store(active, std::memory_order_relaxed);
-}
-
 namespace tacz::android {
 namespace {
 
@@ -1863,40 +1857,6 @@ void readInventoryAmmo(void* player, const std::string& targetAmmoId, InventoryA
     out.totalCount = static_cast<int>(std::clamp<int64_t>(total, 0, 999999));
 }
 
-const void* gAuthInputVtable = nullptr;
-constexpr size_t kAuthInputFlagsOffset = 0x88;
-constexpr uint64_t kSprintDown = uint64_t{1} << 4;
-constexpr uint64_t kSprinting = uint64_t{1} << 20;
-constexpr uint64_t kStartSprinting = uint64_t{1} << 25;
-constexpr uint64_t kStopSprinting = uint64_t{1} << 26;
-
-void suppressPacketSprint(void* packet) {
-    const auto* bytes = static_cast<const std::byte*>(packet);
-    const void* table = nullptr;
-    std::memcpy(&table, bytes, sizeof(table));
-    if (table != gAuthInputVtable) return;
-    uint64_t flags = 0;
-    std::memcpy(&flags, bytes + kAuthInputFlagsOffset, sizeof(flags));
-    if ((flags & (kSprintDown | kSprinting | kStartSprinting)) == 0) return;
-    if (flags & kSprinting) flags |= kStopSprinting;
-    flags &= ~(kSprintDown | kSprinting | kStartSprinting);
-    std::memcpy(static_cast<std::byte*>(packet) + kAuthInputFlagsOffset, &flags, sizeof(flags));
-}
-
-using SendToServerDetourFn = void (*)(void* self, void* packet);
-SendToServerDetourFn gOrigSendToServerDetour = nullptr;
-void* gSendToServerHookTarget = nullptr;
-
-void detourSendToServer(void* self, void* packet) {
-    if (gOrigSendToServerDetour) {
-        if (gArmed.load(std::memory_order_relaxed) &&
-            isSafePtr(self) && isSafePtr(packet)) {
-            if (gAuthInputVtable) suppressPacketSprint(packet);
-        }
-        gOrigSendToServerDetour(self, packet);
-    }
-}
-
 void detourScreenViewRender(void* self, void* renderContext) {
     void* prevCtx = tActiveUiCtx;
     const bool outerPass = (tRenderDepth == 0);
@@ -2178,31 +2138,9 @@ bool EngineAnchors::installHooks(
     gInvSize = address(kInventoryGetSize);
     mReport.heldItemBridgeReady = gHeldBridgeReady;
 
-    const bool sendSrvOk = matchesAnchor(match, kLoopbackPacketSenderSendToServer);
     mReport.scriptBridgeHooked = scriptBridge::install(match.base,
         const_cast<void*>(address(kQuickJsEval)), receiveScriptSignal);
 
-    if (const auto* ctor = address(kPlayerAuthInputPacketCtor); ctor && match.buildIdOk) {
-        gAuthInputVtable = reinterpret_cast<const void*>(match.base + kPlayerAuthInputVtableRva);
-    }
-    if (sendSrvOk && gAuthInputVtable && !gOrigSendToServerDetour) {
-        void* hookOrig = nullptr;
-        void* target = reinterpret_cast<void*>(
-            match.base + kLoopbackPacketSenderSendToServer.rva);
-        const int rc = pl::memory::hook(
-            target, reinterpret_cast<void*>(&detourSendToServer), &hookOrig,
-            pl::memory::HookPriority::Normal);
-        if (rc == 0 && hookOrig) {
-            gOrigSendToServerDetour = reinterpret_cast<SendToServerDetourFn>(hookOrig);
-            gSendToServerHookTarget = target;
-
-            __android_log_print(ANDROID_LOG_INFO, "TACZ",
-                "Sprint-strip detour hooked");
-        } else {
-            __android_log_print(ANDROID_LOG_WARN, "TACZ",
-                "Sprint-strip hook failed rc=%d (walk-cap will be inert)", rc);
-        }
-    }
     __android_log_print(ANDROID_LOG_INFO, kTag, "Bridges: held=%d script=%d",
         gHeldBridgeReady, mReport.scriptBridgeHooked);
 
@@ -2440,8 +2378,6 @@ void EngineAnchors::removeHooks() {
         gRenderItemTarget = nullptr;
         gOrigRenderItem = nullptr;
     }
-    gAuthInputVtable = nullptr;
-    setWalkCapActive(false);
     mReport.renderItemHooked = false;
     gLoggedThirdPersonItem.store(false, std::memory_order_relaxed);
     if (gUpdateSkinTarget) {
@@ -2519,12 +2455,6 @@ void EngineAnchors::removeHooks() {
     gGetCameraEntity = nullptr;
     gGetRawNameId = nullptr;
     gGetPlayerGameType = nullptr;
-    if (gOrigSendToServerDetour && gSendToServerHookTarget) {
-        pl::memory::unhook(gSendToServerHookTarget,
-                           reinterpret_cast<void*>(&detourSendToServer));
-        gOrigSendToServerDetour = nullptr;
-        gSendToServerHookTarget = nullptr;
-    }
     gHeldBridgeReady = false;
     gCrawlOverrideActive.store(false, std::memory_order_relaxed);
     gLocalPosValid.store(false, std::memory_order_relaxed);

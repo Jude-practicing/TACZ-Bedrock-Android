@@ -67,12 +67,6 @@ inline constexpr AnchorSpec kLocalPlayerApplyTurnDelta{
     {0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff},
 };
 
-inline constexpr AnchorSpec kLoopbackPacketSenderSendToServer{
-    "LoopbackPacketSender::sendToServer", 0xc3c34c4, 0x24,
-    {0x39406008, 0x39004028, 0xb9402808, 0x34000008, 0x90000008, 0x52981bc9, 0xf940f508, 0x72bbd5a9},
-    {0xffffffff, 0xffffffff, 0xffffffff, 0xff00001f, 0x9f00001f, 0xffffffff, 0xffffffff, 0xffffffff},
-};
-
 inline constexpr AnchorSpec kInGamePlayScreenRenderLevelPrep{
     "InGamePlayScreen::_renderLevelPrep", 0x92ab22c, 0x28,
     {0xd53bd05a, 0x52981bd7, 0xaa0303f6, 0xf9401748, 0xaa0203f5, 0xaa0103f4, 0xaa0003f3, 0x72bbd5b7},
@@ -169,13 +163,6 @@ inline constexpr AnchorSpec kHudCursorRender{
     {0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff},
 };
 
-inline constexpr uintptr_t kPlayerAuthInputVtableRva = 0x13d083a0;
-inline constexpr AnchorSpec kPlayerAuthInputPacketCtor{
-    "PlayerAuthInputPacket::PlayerAuthInputPacket", 0xd250054, 0x18,
-    {0x52800068, 0xfd000400, 0x6f00e400, 0xb900a008, 0x92800008, 0xf9006c08, 0x528000a8, 0xa901fc1f},
-    {0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff},
-};
-
 inline constexpr AnchorSpec kGameActivityOnTouchEventNative{
     "GameActivity::onTouchEventNative", 0x74b7be0, 0x0,
     {0xa9be7bfd, 0xa9014ff4, 0x910003fd, 0xb4000002, 0xf9405c48, 0xaa0203f3, 0xb4000008, 0xb94063a8},
@@ -186,7 +173,6 @@ inline constexpr AnchorSpec kDiagnosticAnchors[] = {
     kScreenViewRender,
     kHudCursorRender,
     kGameActivityOnTouchEventNative,
-    kPlayerAuthInputPacketCtor,
     kItemRendererRenderGuiItemNew,
     kClientInstanceGetLocalPlayer,
     kClientIsShowingMenu,
@@ -194,7 +180,6 @@ inline constexpr AnchorSpec kDiagnosticAnchors[] = {
     kItemStackBaseGetRawNameId,
     kLevelRendererPlayerGetFov,
     kLocalPlayerApplyTurnDelta,
-    kLoopbackPacketSenderSendToServer,
     kInGamePlayScreenRenderLevelPrep,
     kInGamePlayScreenRender,
     kLevelRendererPlayerSetupCamera,

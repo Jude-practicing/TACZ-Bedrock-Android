@@ -438,8 +438,6 @@ void GunRuntime::syncPlayerKinematics(const PlayerKinematics& kin, double nowSec
     std::lock_guard lock(mMutex);
     mKinValid = kin.valid;
     if (!kin.valid) {
-        mWalkCapArmed = false;
-        setWalkCapActive(false);
         mGameTypeKnown = false;
         mHasPrevPos = false;
         mHasTurnAngles = false;
@@ -661,7 +659,8 @@ void GunRuntime::syncPlayerKinematics(const PlayerKinematics& kin, double nowSec
             }
 
             const bool canSprint = mWalkMoving && mInputUp && !mAiming && !mCrawling &&
-                                   !mCrouching && !mReloading && !mFireHeld;
+                                   !mCrouching && !mReloading && !mFireHeld &&
+                                   mBurstRemaining == 0 && nowSeconds - mLastShotTime >= 0.20;
             if (!canSprint) {
                 mSprinting = false;
                 mSprintCandidateSince = -1.0;
@@ -1539,6 +1538,7 @@ PackStats GunRuntime::loadGunPacks(const std::vector<std::filesystem::path>& can
     mModelCache.clear();
     mLatestPose.clear();
     mActiveHudImageId.clear();
+    mActiveAmmoImageId.clear();
     mActiveHudImageW = 0;
     mActiveHudImageH = 0;
     mLastNbtGunId.clear();
@@ -1732,12 +1732,15 @@ void GunRuntime::setBridgeActive(bool active) {
 void GunRuntime::syncHeldCarrier(const CarrierNbt& held) {
     std::lock_guard lock(mMutex);
     const bool nowHoldingGun = (held.kind == CarrierKind::Gun);
+    const bool slotChanged = mHeldScriptSlot != held.inventorySlot;
+    if (slotChanged) mSentStance = -1;
     mHeldScriptSlot = nowHoldingGun ? held.inventorySlot : -1;
-    mHeldScriptInstance = held.instanceId;
+    if (!nowHoldingGun || slotChanged || mLastNbtGunId != held.gunId || !held.instanceId.empty())
+        mHeldScriptInstance = held.instanceId;
     const auto& typeId = held.rawName.find(':') == std::string::npos ? held.gunId : held.rawName;
     if (mHeldTypeId != typeId) mHeldTypeId = typeId;
-    const std::string key = !nowHoldingGun ? std::string{} : !held.instanceId.empty()
-        ? held.gunId + "/" + held.instanceId : held.gunId + "/slot" + std::to_string(held.inventorySlot);
+    const std::string key = !nowHoldingGun ? std::string{} : !mHeldScriptInstance.empty()
+        ? held.gunId + "/" + mHeldScriptInstance : held.gunId + "/slot" + std::to_string(held.inventorySlot);
     const bool instanceChanged = key != mHeldInstanceKey;
     bool changed = false;
 
@@ -1794,7 +1797,7 @@ void GunRuntime::syncHeldCarrier(const CarrierNbt& held) {
                         mSelectedIdx = i;
                         saveCurrentMagStateLocked();
                         const auto previousKey = mHeldInstanceKey;
-                        const bool assignedId = instanceChanged && !held.instanceId.empty() &&
+                        const bool assignedId = instanceChanged && !mHeldScriptInstance.empty() &&
                             held.gunId == mLastNbtGunId &&
                             previousKey == held.gunId + "/slot" + std::to_string(held.inventorySlot);
                         if (assignedId) {
@@ -1839,8 +1842,35 @@ void GunRuntime::syncHeldCarrier(const CarrierNbt& held) {
         changed = true;
     }
 
-    if (mHoldingGun && mBoundToNbt && mActiveInstalled != held.installed) {
-        mActiveInstalled = held.installed;
+    auto response = nowHoldingGun ? scriptBridge::takeGunState() : std::nullopt;
+    const gun::InstalledAttachments* installed = mHasScriptLoadout ? nullptr : &held.installed;
+    if (response && mBoundToNbt && response->session == mGunSessionEpoch &&
+        (held.instanceId.empty() || response->instance == held.instanceId)) {
+        mHasScriptLoadout = true;
+        mHeldScriptInstance = response->instance;
+        installed = &response->installed;
+        if (mOffhandAttachment != response->offhand) {
+            mOffhandAttachment = std::move(response->offhand);
+            changed = true;
+        }
+        if (response->rejected && mRefitOpen) {
+            mRefitNotice = "Check the attachment type and your inventory";
+            mRefitNoticeUntil = mLastTick + 2.4;
+            playDisplaySoundLocked("dry_fire", 0.55f);
+            changed = true;
+        }
+    }
+    if (mHoldingGun && mBoundToNbt && installed && mActiveInstalled != *installed) {
+        if (mRefitOpen && response && installed == &response->installed && !response->rejected) {
+            for (size_t i = 0; i < installed->size(); ++i) {
+                if ((*installed)[i] == mActiveInstalled[i]) continue;
+                const bool removing = (*installed)[i].empty();
+                if (auto rid = pack::ResourceId::parse(removing ? mActiveInstalled[i] : (*installed)[i]))
+                    playAttachmentSoundLocked(*rid, removing ? "uninstall" : "install");
+            }
+        }
+        mActiveInstalled = *installed;
+        mRefitNotice.clear();
         mScopeZoomIndex = 0;
         refreshAttachmentStateLocked(true);
         if (mRefitOpen) ensureRefitIconsUploadedLocked();
@@ -1876,7 +1906,8 @@ std::string GunRuntime::itemStateKeyLocked() const {
 
 bool GunRuntime::queueGunActionLocked(std::string_view name, Json args) {
     if (!mHoldingGun || mHeldScriptSlot < 0 || mHeldTypeId.empty()) return false;
-    auto held = Json::array({mHeldScriptSlot, mHeldTypeId, mHeldScriptInstance});
+    auto held = Json::array({mHeldScriptSlot, mHeldTypeId,
+        name == "stance" ? std::string{} : mHeldScriptInstance, mGunSessionEpoch});
     return scriptBridge::queueAction(Json::array({name, std::move(args), std::move(held)}));
 }
 
@@ -2083,6 +2114,8 @@ void GunRuntime::equipLocked(const pack::ResourceId& id, double nowSeconds, std:
         mAnimCtx.putAwayTime = mCurrentGun->data.putAwayTime;
 
     mGunSessionEpoch++;
+    mOffhandAttachment.clear();
+    mHasScriptLoadout = false;
     mPendingTracers.clear();
     mPendingShells.clear();
     mScopeZoomIndex = 0;
@@ -2197,6 +2230,13 @@ void GunRuntime::equipLocked(const pack::ResourceId& id, double nowSeconds, std:
         : id;
     ensureModelAssetLocked(dispId, mCurrentDisplay);
     ensureHudImageLocked(mCurrentDisplay, false);
+    mActiveAmmoImageId.clear();
+    if (mCurrentGun && mCurrentGun->data.ammoId) {
+        const auto& ammo = *mCurrentGun->data.ammoId;
+        const auto slot = mRegistry.ammoSlot(ammo).value_or(pack::ResourceId{ammo.ns, "ammo/slot/" + ammo.path});
+        mActiveAmmoImageId = ensureSlotImageUploadedLocked(
+            pack::assetPath(slot, "textures", ".png"), "tacz.wb.ammo." + ammo.toString());
+    }
 }
 
 void GunRuntime::ensureHudImageLocked(const pack::GunDisplay* display, bool empty) {
@@ -2655,6 +2695,18 @@ void GunRuntime::triggerRefitToggle() {
         mInspecting = false;
         mRefitFrozenWalkDist = mWalkDist;
         mRefitDesiredSlot = model::refitview::None;
+        for (size_t i = 0; i < mCompatAtts.size(); ++i) {
+            const auto& list = mCompatAtts[i];
+            if (list.empty()) continue;
+            if (mRefitDesiredSlot < 0) mRefitDesiredSlot = static_cast<int>(i);
+            if (std::any_of(list.begin(), list.end(), [this](const auto& id) {
+                const auto key = id.toString();
+                return key == mOffhandAttachment || mOwnedAttachments.contains(key);
+            })) {
+                mRefitDesiredSlot = static_cast<int>(i);
+                break;
+            }
+        }
         mRefitView.setOpen(true);
         sendLuaTriggerLocked("idle");
         mLastMoveState = "idle";
@@ -2711,10 +2763,7 @@ void GunRuntime::equipRefitAttachment(int slot, const std::string& attId) {
 
     if (attId.empty()) {
         if (!prevId.empty()) {
-            if (requestHeldAttachmentLocked(s, {})) {
-                if (auto rid = pack::ResourceId::parse(prevId)) playAttachmentSoundLocked(*rid, "uninstall");
-                return;
-            }
+            if (requestHeldAttachmentLocked(s, {})) return;
             if (auto rid = pack::ResourceId::parse(prevId)) {
                 playAttachmentSoundLocked(*rid, "uninstall");
             }
@@ -2742,6 +2791,7 @@ void GunRuntime::equipRefitAttachment(int slot, const std::string& attId) {
 
     const bool isBuiltinNow = prevId.empty() && mActiveRenderAtts[s] && mActiveRenderAtts[s]->toString() == attId;
     if (isBuiltinNow) return;
+    if (requestHeldAttachmentLocked(s, attId)) return;
 
     if (enforceSurvival) {
         auto it = mOwnedAttachments.find(attId);
@@ -2754,10 +2804,6 @@ void GunRuntime::equipRefitAttachment(int slot, const std::string& attId) {
             return;
         }
 
-        if (requestHeldAttachmentLocked(s, attId)) {
-            playAttachmentSoundLocked(*matched, "install");
-            return;
-        }
         if (have <= 1) mOwnedAttachments.erase(it);
         else it->second = have - 1;
         if (!prevId.empty()) {
@@ -2765,10 +2811,6 @@ void GunRuntime::equipRefitAttachment(int slot, const std::string& attId) {
         }
     }
 
-    if (requestHeldAttachmentLocked(s, attId)) {
-        playAttachmentSoundLocked(*matched, "install");
-        return;
-    }
     mRefitNotice.clear();
     mActiveInstalled[s] = attId;
     playAttachmentSoundLocked(*matched, "install");
@@ -2865,7 +2907,7 @@ void GunRuntime::stepRefitAttachment(int delta) {
         if (cand == 0 || !enforceSurvival) break;
         const std::string cid = list[static_cast<size_t>(cand - 1)].toString();
         auto oit = mOwnedAttachments.find(cid);
-        if (oit != mOwnedAttachments.end() && oit->second > 0) break;
+        if (cid == mOffhandAttachment || (oit != mOwnedAttachments.end() && oit->second > 0)) break;
     }
     if (next == cur) {
         if (enforceSurvival) {
@@ -2877,11 +2919,7 @@ void GunRuntime::stepRefitAttachment(int delta) {
         return;
     }
 
-    if (requestHeldAttachmentLocked(s, next == 0 ? std::string{} : list[static_cast<size_t>(next - 1)].toString())) {
-        if (auto sound = pack::ResourceId::parse(next == 0 ? prevId : list[static_cast<size_t>(next - 1)].toString()))
-            playAttachmentSoundLocked(*sound, next == 0 ? "uninstall" : "install");
-        return;
-    }
+    if (requestHeldAttachmentLocked(s, next == 0 ? std::string{} : list[static_cast<size_t>(next - 1)].toString())) return;
     if (next == 0) {
         if (enforceSurvival && !prevId.empty()) {
             mOwnedAttachments[prevId] += 1;
@@ -3290,15 +3328,13 @@ void GunRuntime::fireOneShotLocked(double nowSeconds) {
 
 void GunRuntime::tick(double nowSeconds) {
     std::lock_guard lock(mMutex);
-    const bool walkCap = mKinValid && mHoldingGun && (mAiming || mFireHeld || mReloading || mBurstRemaining > 0);
-    if (walkCap != mWalkCapArmed) {
-        mWalkCapArmed = walkCap;
-        setWalkCapActive(walkCap);
-    }
+    const bool walkCap = mHoldingGun && !mRefitOpen && (mAiming || mFireHeld || mReloading ||
+        mBurstRemaining > 0 || nowSeconds - mLastShotTime < 0.20);
     if (walkCap) mSprinting = false;
     if (mBridgeActive && mHoldingGun && mCurrentGun && mHeldScriptSlot >= 0) {
         const bool aiming = mAiming && !mRefitOpen;
-        const int stance = (aiming ? 1 : 0) | (mReloading ? 2 : 0) | (mSprinting ? 4 : 0);
+        const int stance = (aiming ? 1 : 0) | (mReloading ? 2 : 0) | (mSprinting ? 4 : 0) |
+                           (walkCap ? 8 : 0) | (mRefitOpen ? 16 : 0);
         if (stance != mSentStance || nowSeconds >= mNextStanceSync) {
             const float factor = mEffStats.weightFactor *
                 (1.f + model::movementModifier(mEffStats.movement, aiming, mReloading));
@@ -3837,11 +3873,7 @@ HudSnapshot GunRuntime::snapshot() const {
     s.gunType = mCurrentGun->index.type;
     if (mCurrentGun->data.ammoId) {
         s.ammoId = mCurrentGun->data.ammoId->toString();
-        if (const auto* ae = mRegistry.ammo(*mCurrentGun->data.ammoId)) {
-            s.ammoName = resolveHudLabel(mRegistry, ae->index.name, mCurrentGun->data.ammoId->path);
-        } else {
-            s.ammoName = mCurrentGun->data.ammoId->path;
-        }
+        s.ammoImageId = mActiveAmmoImageId;
     }
     s.hudImageId = mActiveHudImageId;
     s.hudImageW = mActiveHudImageW;
@@ -4003,7 +4035,7 @@ HudSnapshot GunRuntime::snapshot() const {
             e.builtin = (mActiveInstalled[slotIdx].empty() && mActiveRenderAtts[slotIdx] &&
                          mActiveRenderAtts[slotIdx]->toString() == e.attId);
             auto oit = mOwnedAttachments.find(e.attId);
-            e.ownedCount = (oit != mOwnedAttachments.end()) ? oit->second : 0;
+            e.ownedCount = (oit != mOwnedAttachments.end() ? oit->second : 0) + int(e.attId == mOffhandAttachment);
             e.owned = !enforceSurvival || e.installed || e.builtin || (e.ownedCount > 0);
             e.locked = enforceSurvival && !e.owned;
             s.refitEntries.push_back(std::move(e));

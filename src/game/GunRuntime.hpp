@@ -201,7 +201,7 @@ struct HudSnapshot {
     std::string gunName;
     std::string gunType;
     std::string ammoId;
-    std::string ammoName;
+    std::string ammoImageId;
     std::string hudImageId;
     int hudImageW = 0;
     int hudImageH = 0;
@@ -431,7 +431,7 @@ struct HudSnapshot {
     PackStats stats;
 
     [[nodiscard]] bool shouldRenderHud() const {
-        if (hudEditMode || workbenchOpen) return true;
+        if (hudEditMode || workbenchOpen || refitOpen) return true;
         if (!hudVisible) return false;
         if (holdOnlyHud && bridgeActive && !holdingGun) return false;
         return true;
@@ -658,7 +658,6 @@ private:
 
     bool mAimToggleMode = true;
     bool mAiming = false;
-    bool mWalkCapArmed = false;
     int mSentStance = -1;
     double mNextStanceSync = 0.0;
     float mAimProgress = 0.0f;
@@ -743,6 +742,7 @@ private:
     std::string mLastSound;
 
     std::string mActiveHudImageId;
+    std::string mActiveAmmoImageId;
     int mActiveHudImageW = 0;
     int mActiveHudImageH = 0;
     std::vector<std::string> mUploadedImageIds;
@@ -801,6 +801,8 @@ private:
     std::string mHeldInstanceKey;
     std::string mHeldTypeId;
     std::string mHeldScriptInstance;
+    std::string mOffhandAttachment;
+    bool mHasScriptLoadout = false;
     int mHeldScriptSlot = -1;
     bool queueGunActionLocked(std::string_view name, nlohmann::json args);
     std::string itemStateKeyLocked() const;

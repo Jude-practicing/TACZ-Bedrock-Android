@@ -436,7 +436,7 @@ class PackCatalog:
                 f"tacz:att_{category}" if kind == "attachments" else "tacz:ammo"]
             components = {"minecraft:max_stack_size": min(64, max(1, index.get("stack_size", 64))) if kind == "ammo" else 1,
                           "minecraft:display_name": {"value": label}, "minecraft:icon": icon_name,
-                          "minecraft:allow_off_hand": kind == "guns", "minecraft:tags": {"tags": tags}}
+                          "minecraft:allow_off_hand": kind in ("guns", "attachments"), "minecraft:tags": {"tags": tags}}
             if kind == "guns":
                 components.update({"minecraft:hand_equipped": True, "minecraft:can_destroy_in_creative": False})
                 self._write_attachable(out, display, item, slug, ns, asset, portable, json_text)

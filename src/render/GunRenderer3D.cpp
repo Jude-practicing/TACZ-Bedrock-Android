@@ -43,7 +43,13 @@ namespace {
 constexpr const char* kTag = "TaCZ-3D";
 
 std::atomic<bool> gThermalViewActive{false};
-std::atomic<bool> gWorldPass{false};
+using RenderClock = std::chrono::steady_clock;
+std::atomic<RenderClock::rep> gWorldUntil{0};
+
+bool hasWorldPass() {
+    const auto until = gWorldUntil.load(std::memory_order_acquire);
+    return until != 0 && RenderClock::now().time_since_epoch().count() < until;
+}
 
 constexpr const char* kLaserVertSrc = R"GLSL(#version 300 es
 precision highp float;
@@ -959,6 +965,7 @@ struct GunRenderer3D::Impl {
     std::string loadedModel;
 
     EGLSurface trackedSurface = EGL_NO_SURFACE;
+    EGLContext sceneContext = EGL_NO_CONTEXT;
     bool sceneStarted = false;
     bool drewThisFrame = false;
     GLint worldFbo = -1;
@@ -1609,8 +1616,9 @@ void main() {
         EGLDisplay dpy = eglGetCurrentDisplay();
         if (ctx == EGL_NO_CONTEXT || surface == EGL_NO_SURFACE || dpy == EGL_NO_DISPLAY) return;
 
-        const bool sameSurface = (ctx == boundCtx && surface == trackedSurface);
+        const bool sameSurface = (ctx == sceneContext && surface == trackedSurface);
         if (sameSurface && drewThisFrame) return;
+        if (!sameSurface && !colorClear) return;
 
         GLint vp[4]{};
         glGetIntegerv(GL_VIEWPORT, vp);
@@ -1640,6 +1648,7 @@ void main() {
 
         if (!sameSurface) {
             trackedSurface = surface;
+            sceneContext = ctx;
             sceneStarted = false;
             drewThisFrame = false;
             worldFbo = -1;
@@ -1661,10 +1670,10 @@ void main() {
         glGetIntegerv(GL_CURRENT_PROGRAM, &sceneProg);
         if (!sceneProg || sceneProg == sceneStartProgram) return;
 
-        if (!gWorldPass.load(std::memory_order_acquire)) return;
+        if (!hasWorldPass()) return;
         bholes::drawPreUi();
 
-        if (renderIntoTarget(ctx, curFbo, w, h)) {
+        if (renderIntoTarget(ctx, curFbo, w, h, true)) {
             drewThisFrame = true;
             drewPreUi.store(true, std::memory_order_relaxed);
         }
@@ -1673,16 +1682,16 @@ void main() {
     void onSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         std::unique_lock frameLock(frameMutex, std::try_to_lock);
         if (!frameLock.owns_lock()) return;
-        const bool worldPass = gWorldPass.exchange(false, std::memory_order_acq_rel);
+        if (surface == EGL_NO_SURFACE || surface != eglGetCurrentSurface(EGL_DRAW)) return;
+        const auto ctx = eglGetCurrentContext();
+        if (ctx == EGL_NO_CONTEXT) return;
+        if (sceneStarted && (surface != trackedSurface || ctx != sceneContext)) return;
         const bool alreadyDrew = drewThisFrame;
-
-        if (surface == trackedSurface || trackedSurface == EGL_NO_SURFACE) {
-            sceneStarted = false;
-            drewThisFrame = false;
-            worldFbo = -1;
-        }
-        if (!worldPass) { gThermalViewActive.store(false, std::memory_order_relaxed); return; }
+        sceneStarted = false;
+        drewThisFrame = false;
+        worldFbo = -1;
         if (alreadyDrew) return;
+        if (!hasWorldPass()) { gThermalViewActive.store(false, std::memory_order_relaxed); return; }
 
         if (!enabled.load(std::memory_order_relaxed)) return;
         if (inMenu.load(std::memory_order_relaxed)) return;
@@ -1697,12 +1706,9 @@ void main() {
 
         if (surfW < 320 || surfH < 180) return;
 
-        EGLContext ctx = eglGetCurrentContext();
-        if (ctx == EGL_NO_CONTEXT) return;
-
         bholes::drawOnSwap();
 
-        if (renderIntoTarget(ctx, 0, surfW, surfH)) {
+        if (renderIntoTarget(ctx, 0, surfW, surfH, false)) {
             drewPreUi.store(false, std::memory_order_relaxed);
         }
     }
@@ -1803,9 +1809,9 @@ void main() {
         drainGlErrors();
     }
 
-    bool renderIntoTarget(EGLContext ctx, GLint targetFbo, int surfW, int surfH) {
+    bool renderIntoTarget(EGLContext ctx, GLint targetFbo, int surfW, int surfH, bool beforeHud) {
         try {
-            return renderIntoTargetUnchecked(ctx, targetFbo, surfW, surfH);
+            return renderIntoTargetUnchecked(ctx, targetFbo, surfW, surfH, beforeHud);
         } catch (const std::exception& ex) {
             __android_log_print(ANDROID_LOG_ERROR, "TaCZ-Android", "render C++ exception: %s; disabling 3D until reload", ex.what());
             __android_log_print(ANDROID_LOG_ERROR, kTag, "3D renderer exception: %s", ex.what());
@@ -1878,7 +1884,7 @@ void main() {
         return glGetError() == GL_NO_ERROR;
     }
 
-    bool renderIntoTargetUnchecked(EGLContext ctx, GLint targetFbo, int surfW, int surfH) {
+    bool renderIntoTargetUnchecked(EGLContext ctx, GLint targetFbo, int surfW, int surfH, bool beforeHud) {
         RenderFrame3D frame = snapshotFn();
 
         gThermalViewActive.store(false, std::memory_order_relaxed);
@@ -2954,7 +2960,7 @@ void main() {
         glDisable(GL_STENCIL_TEST);
         glStencilMask(0xFF);
 
-        if (frame.bgBlurEnabled && refitOpenEase > 0.01f) {
+        if (beforeHud && frame.bgBlurEnabled && refitOpenEase > 0.01f) {
             applyBackgroundBlur(targetFbo, surfW, surfH, refitOpenEase, 0.80f);
         }
 
@@ -3191,7 +3197,10 @@ void GunRenderer3D::setThermalModeOverride(int mode) {
     mImpl->thermalModeOverride.store(std::clamp(mode, 0, 5), std::memory_order_relaxed);
 }
 
-void GunRenderer3D::markWorldPass() { gWorldPass.store(true, std::memory_order_release); }
+void GunRenderer3D::markWorldPass() {
+    const auto until = RenderClock::now() + std::chrono::milliseconds(250);
+    gWorldUntil.store(until.time_since_epoch().count(), std::memory_order_release);
+}
 
 bool GunRenderer3D::thermalViewActive() {
     return gThermalViewActive.load(std::memory_order_relaxed);
@@ -3222,11 +3231,12 @@ bool GunRenderer3D::hasSyncedPlayerSkin() const {
 
 void GunRenderer3D::setInMenu(bool inMenu) {
     mImpl->inMenu.store(inMenu, std::memory_order_relaxed);
+    if (inMenu) gWorldUntil.store(0, std::memory_order_release);
 }
 
 void GunRenderer3D::setInWorld(bool inWorld) {
     mImpl->inWorld.store(inWorld, std::memory_order_relaxed);
-    if (!inWorld) gWorldPass.store(false, std::memory_order_release);
+    if (!inWorld) gWorldUntil.store(0, std::memory_order_release);
 }
 
 void GunRenderer3D::setFirstPerson(bool firstPerson) {

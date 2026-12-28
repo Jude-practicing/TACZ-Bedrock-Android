@@ -119,6 +119,4 @@ bool getHoleWorldBasis(glm::mat4& worldBasis, glm::vec3& camPos);
 
 }
 
-void setWalkCapActive(bool active);
-
 int copyHeatBlobs(float* out, int maxBlobs);

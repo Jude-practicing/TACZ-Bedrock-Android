@@ -1430,8 +1430,9 @@ try {
 function normalizeAttTypeId(token) {
     if (!token || token === "none") return "";
     const [ns, path] = (token.includes(":") ? token : "tacz:" + token).toLowerCase().split(":");
-    if (!/^[a-z0-9_]+$/.test(ns) || !/^[a-z0-9_./-]+$/.test(path)) return "";
-    return ns + ":" + (path.startsWith("att_") ? path : "att_" + path);
+    if (!/^[a-z0-9_.-]+$/.test(ns) || !/^[a-z0-9_./-]+$/.test(path)) return "";
+    const item = ns + ":att_" + path;
+    return !path.startsWith("att_") || Object.hasOwn(PACK_ATTACHMENTS, item) ? item : ns + ":" + path;
 }
 
 const loadedKey = "tacz:loaded";
@@ -1730,6 +1731,16 @@ function readInstalled(item) {
     } catch { return []; }
 }
 
+function sendGunState(player, gun, session, rejected = false) {
+    if (!Number.isSafeInteger(session) || !gun) return;
+    const resource = id => typeof id === "string" ? id.replace(":att_", ":") : "";
+    const worn = player.getComponent("minecraft:equippable")?.getEquipment(MC.EquipmentSlot.Offhand);
+    const offhand = worn?.typeId.includes(":att_") ? resource(worn.typeId) : "";
+    const slots = readInstalled(gun).map(resource);
+    notifyNative(player, "gun_state_" + JSON.stringify([session, gun.getDynamicProperty(instanceKey) ?? "",
+        slots, offhand, rejected]));
+}
+
 function changeAttachment(player, expectedGun, slot, token) {
     if (!Number.isInteger(slot) || !slotTags[slot]) return;
     const creative = player.getGameMode() === MC.GameMode.Creative;
@@ -1740,20 +1751,27 @@ function changeAttachment(player, expectedGun, slot, token) {
     const desired = normalizeAttTypeId(token);
     if (!desired && token !== "none") return;
     if (desired) {
-        const def = MC.ItemTypes.get(desired);
-        if (!def || !new ItemStack(def).hasTag("tacz:att_" + slotTags[slot])) return;
+        const category = PACK_ATTACHMENTS[desired]?.slot;
+        if (!MC.ItemTypes.get(desired) || (category ? category.toLowerCase() !== slotTags[slot] :
+            !new ItemStack(desired, 1).hasTag("tacz:att_" + slotTags[slot]))) return;
     }
     const slots = readInstalled(gun);
     const previous = slots[slot];
-    if (previous === desired || (!previous && !desired)) return;
+    if (previous === desired || (!previous && !desired)) return true;
 
-    let source = -1, part;
+    let source, part;
     if (desired && !creative) {
-        for (let i = 0; i < Math.min(36, inventory.size); ++i) {
-            const item = inventory.getItem(i);
-            if (item?.typeId === desired && item.hasTag("tacz:att_" + slotTags[slot])) {
-                source = i;
+        const equipment = player.getComponent("minecraft:equippable");
+        part = equipment?.getEquipment(MC.EquipmentSlot.Offhand);
+        if (part?.typeId === desired) {
+            source = item => equipment.setEquipment(MC.EquipmentSlot.Offhand, item);
+        } else {
+            part = undefined;
+            for (let i = 0; i < inventory.size; ++i) {
+                const item = inventory.getItem(i);
+                if (item?.typeId !== desired) continue;
                 part = item;
+                source = replacement => { inventory.setItem(i, replacement); return true; };
                 break;
             }
         }
@@ -1770,19 +1788,17 @@ function changeAttachment(player, expectedGun, slot, token) {
         updated.setDynamicProperty(loadedKey, String(Math.min(before, magazineLimit(profile, slots))));
     }
     if (part) {
-        if (part.amount === 1) inventory.setItem(source, undefined);
-        else {
-            const remaining = part.clone();
-            remaining.amount--;
-            inventory.setItem(source, remaining);
-        }
+        const remaining = part.amount > 1 ? part.clone() : undefined;
+        if (remaining) remaining.amount--;
+        if (!source(remaining)) return;
     }
     try { inventory.setItem(hand, updated); }
     catch (error) {
-        if (part) inventory.setItem(source, part);
+        if (part) source(part);
         throw error;
     }
     if (!creative && previous && MC.ItemTypes.get(previous)) giveOrDropItem(player, previous, 1);
+    return true;
 }
 
 function craftAtWorkbench(player, kind, result, batches) {
@@ -1820,7 +1836,7 @@ function applyNativeAction(player, [action, args, expectedHeld]) {
         case "sling": toggleSling(player); return;
     }
     if (!expectedHeld) return;
-    const [slot, gun, instance] = expectedHeld;
+    const [slot, gun, instance, session] = expectedHeld;
     if (player.selectedSlotIndex !== slot || !gunProfile(gun)) return;
     const inventory = player.getComponent("minecraft:inventory")?.container;
     const held = inventory?.getItem(slot);
@@ -1833,6 +1849,7 @@ function applyNativeAction(player, [action, args, expectedHeld]) {
             if (!profile.inventoryFeed && !profile.infinite && held.getDynamicProperty(loadedKey) === undefined) {
                 saveRounds(player, inventory, held, magazineLimit(profile, readInstalled(held)));
             }
+            sendGunState(player, held, session);
             if (profile.ammo) {
                 const stored = readAmmoBox(player)[itemForAmmo(profile.ammo)] || 0;
                 notifyNative(player, "box_" + stored + "_" + profile.ammo);
@@ -1848,7 +1865,12 @@ function applyNativeAction(player, [action, args, expectedHeld]) {
         case "unload": saveRounds(player, inventory, held, 0); break;
         case "reload": playGunAction(player, "reload", gun); break;
         case "melee": meleeWithGun(player, gun); break;
-        case "refit": changeAttachment(player, gun, ...args); break;
+        case "refit": {
+            let accepted = false;
+            try { accepted = changeAttachment(player, gun, ...args); }
+            finally { sendGunState(player, inventory.getItem(slot), session, !accepted); }
+            break;
+        }
     }
 }
 

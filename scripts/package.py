@@ -9,7 +9,7 @@ from gunpacks import PackCatalog, read_jsonc, read_pack
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 NATIVE_PACK = ROOT / "addon/tacz_rp/gunpacks/tacz_default_gun.zip"
 PRESETS = {"Light": 2, "Medium": 5, "Heavy": None}
 

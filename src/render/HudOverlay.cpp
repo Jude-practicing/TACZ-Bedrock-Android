@@ -1066,6 +1066,7 @@ bool HudOverlay::handleTouch(int action, int pointerId, float x, float y, RefitT
     }
 
     std::lock_guard lock(mHitMutex);
+    if (!mHitMap.open || stamp.epoch != mInputEpoch.load(std::memory_order_acquire)) return false;
     auto hitTest = [&](float px, float py) -> RefitTouchAction {
         const float pad = 6.0f;
         if (mHitMap.closeBtn.contains(px, py, pad)) {
@@ -1100,7 +1101,12 @@ bool HudOverlay::handleTouch(int action, int pointerId, float x, float y, RefitT
     };
 
     if (masked == 0   || masked == 5  ) {
+        if (mActivePointer >= 0) return true;
         const auto h = hitTest(x, y);
+        if (h.kind == RefitTouchActionKind::SelectSlot) {
+            if (mHitMap.slotAllowed[static_cast<size_t>(h.slot)]) outAction = h;
+            return true;
+        }
         const bool inList = (mHitMap.selectedSlot >= 0 && mHitMap.listBounds.contains(x, y, 8.0f));
         if (h.kind != RefitTouchActionKind::None || inList) {
             mActivePointer = pointerId;
@@ -1159,9 +1165,10 @@ void HudOverlay::render(const HudSnapshot& snap, bool force, bool allowDraw) {
         force=true;
     }
     const auto surf = pl::modmenu::getHudSurfaceSize();
-    const bool hasSurf = (surf.width > 64.0f && surf.height > 64.0f);
-    const float sw = hasSurf ? surf.width : 1280.0f;
-    const float sh = hasSurf ? surf.height : 720.0f;
+    const bool measured = surf.width > 64.f && surf.height > 64.f;
+    const bool hasSurf = measured || (mLastSurfW > 64.f && mLastSurfH > 64.f);
+    const float sw = measured ? surf.width : hasSurf ? mLastSurfW : 1280.f;
+    const float sh = measured ? surf.height : hasSurf ? mLastSurfH : 720.f;
 
     float gsPreview = 2.5f;
     UiRect ammoBoxPreview{};
@@ -1196,7 +1203,7 @@ void HudOverlay::render(const HudSnapshot& snap, bool force, bool allowDraw) {
         }
     }
 
-    const bool sizeChanged = hasSurf && (std::fabs(surf.width - mLastSurfW) > 1.0f || std::fabs(surf.height - mLastSurfH) > 1.0f);
+    const bool sizeChanged = measured && (std::fabs(surf.width - mLastSurfW) > 1.0f || std::fabs(surf.height - mLastSurfH) > 1.0f);
     const bool editorChanged = (inLauncherEditor != mLastLauncherHudEditor);
 
     if (!force && !sizeChanged && !editorChanged && !hasFeedbackAnim && mHadCommands &&
@@ -1206,7 +1213,7 @@ void HudOverlay::render(const HudSnapshot& snap, bool force, bool allowDraw) {
     mLastRevision = snap.revision;
     mLastPressedMask = pressedMask;
     mLastLauncherHudEditor = inLauncherEditor;
-    if (hasSurf) {
+    if (measured) {
         mLastSurfW = surf.width;
         mLastSurfH = surf.height;
     }
@@ -2169,7 +2176,10 @@ void HudOverlay::render(const HudSnapshot& snap, bool force, bool allowDraw) {
                 for (int rIdx = 0; rIdx < rows; ++rIdx) {
                     const auto& e = snap.refitEntries[static_cast<size_t>(begin + rIdx)];
                     const auto& er = lay.entries[static_cast<size_t>(rIdx)];
-                    hm.entries.push_back({er, e.attId});
+                    const float labelWidth = std::min(220.f, 18.f + 7.f * std::min(22, static_cast<int>(utf8CodepointCount(e.attName))));
+                    hm.entries.push_back({{er.x - labelWidth, er.y, er.w + labelWidth, er.h}, e.attId});
+                    hm.listBounds.x = std::min(hm.listBounds.x, er.x - labelWidth);
+                    hm.listBounds.w = er.x + er.w + 8.f - hm.listBounds.x;
 
                     const bool active = e.installed || e.builtin;
                     const bool locked = e.locked;
@@ -2348,7 +2358,11 @@ void HudOverlay::render(const HudSnapshot& snap, bool force, bool allowDraw) {
     const float unscaledCurW = static_cast<float>(ammoStr.size()) * 6.0f;
     const float hudGuiW = 148.0f;
     const float hudGuiH = 56.0f;
-    const auto gl = model::hud::layout(hudGuiW, hudGuiH, unscaledCurW);
+    const float reserveWidth = resStr.empty() ? 0.f : snap.infiniteAmmo ? 8.f : 6.f * model::hud::Layout::ReserveScale * resStr.size();
+    const float iconOffset = std::max(11.f, reserveWidth) + 2.f;
+    const float extra = snap.ammoImageId.empty() ? 0.f :
+        std::max(0.f, unscaledCurW * model::hud::Layout::CurrentScale + iconOffset + 16.f - 68.f);
+    const auto gl = model::hud::layout(hudGuiW - extra, hudGuiH, unscaledCurW);
 
     const float rightPad = std::clamp(sw * 0.016f, 12.0f, 26.0f);
     const float bottomPad = std::clamp(sh * 0.018f, 10.0f, 24.0f);
@@ -2438,11 +2452,9 @@ void HudOverlay::render(const HudSnapshot& snap, bool force, bool allowDraw) {
     cmds.push_back(makeImage(mx + 1.2f, my + 1.2f, modeSz, modeSz, modeImg, 0x90000000u));
     cmds.push_back(makeImage(mx, my, modeSz, modeSz, modeImg, 0xFFFFFFFFu));
 
-    if (!snap.ammoName.empty()) {
-        std::string caliber = snap.ammoName;
-        if (utf8CodepointCount(caliber) > 18) caliber = caliber.substr(0, utf8ByteLenForCodepoints(caliber, 17)) + "…";
-        pushShadowText(cmds, toX(hudGuiW - 2.f), toY(hudGuiH - 1.8f), caliber, 6.8f * gs,
-                       0xFFE5E9EFu, 1.f, std::max(1.f, gs * 0.45f));
+    if (!snap.ammoImageId.empty()) {
+        cmds.push_back(makeImage(toX(gl.reserve.x + iconOffset), toY(gl.reserve.y + 0.5f),
+                                 16.f * gs, 16.f * gs, snap.ammoImageId, 0xFFFFFFFFu));
     }
 
     scaleCmdAlpha(cmds, ammoCmdStart, snap.ammoHudOpacity);
